@@ -7,7 +7,7 @@
 
 키는 환경변수로만 받습니다(코드·HTML에 넣지 않음).
 """
-import argparse, datetime as dt, difflib, email.utils, html, json, os, re, sys, urllib.parse, urllib.request
+import argparse, datetime as dt, difflib, email.utils, html, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
 API = "https://openapi.naver.com/v1/search/news.json"
 QUERIES = ["HBM", "고대역폭메모리", "SK하이닉스 HBM", "삼성전자 HBM", "마이크론 HBM", "HBM4"]
@@ -46,8 +46,16 @@ def norm(title):
 def fetch(query, cid, secret, display):
     url = API + "?" + urllib.parse.urlencode({"query": query, "display": display, "sort": "date"})
     req = urllib.request.Request(url, headers={"X-Naver-Client-Id": cid, "X-Naver-Client-Secret": secret})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.load(r).get("items", [])
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r).get("items", [])
+    except urllib.error.HTTPError as e:  # 네이버 오류 코드·설명을 그대로 남김(키 값은 출력하지 않음)
+        try:
+            body = json.loads(e.read().decode("utf-8", "replace"))
+            detail = f"{body.get('errorCode', '')} {body.get('errorMessage', '')}".strip()
+        except Exception:
+            detail = ""
+        raise RuntimeError(f"HTTP {e.code} {detail}") from None
 
 def build(raw, days, limit, now):
     items, seen = [], []
@@ -104,12 +112,18 @@ def main():
         cid, secret = os.environ.get("NAVER_CLIENT_ID"), os.environ.get("NAVER_CLIENT_SECRET")
         if not cid or not secret:
             sys.exit("NAVER_CLIENT_ID / NAVER_CLIENT_SECRET 환경변수가 필요합니다 (샘플은 --sample).")
-        raw = []
+        print(f"Client ID 길이 {len(cid.strip())}자, Secret 길이 {len(secret.strip())}자"
+              + (" (앞뒤 공백 있음)" if cid != cid.strip() or secret != secret.strip() else ""), file=sys.stderr)
+        cid, secret = cid.strip(), secret.strip()
+        raw, failed = [], 0
         for q in QUERIES:
             try:
                 raw += fetch(q, cid, secret, a.display)
             except Exception as e:  # 한 검색어 실패는 건너뜀
+                failed += 1
                 print(f"[경고] '{q}' 요청 실패: {e}", file=sys.stderr)
+        if failed == len(QUERIES):
+            sys.exit("모든 검색어 요청 실패: 키 값·검색 API 사용 설정을 확인하세요.")
         items, is_sample = build(raw, a.days, a.limit, now), False
         if not items and os.path.exists(a.out):
             sys.exit("새 기사 0건: 기존 news.json을 유지합니다.")
