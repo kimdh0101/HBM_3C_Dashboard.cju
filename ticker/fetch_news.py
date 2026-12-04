@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""네이버 뉴스 검색 API로 HBM 관련 최신 보도를 받아 news.json으로 저장합니다.
+"""네이버 뉴스 검색 API(개발자센터 또는 NAVER API HUB)로 HBM 관련 최신 보도를 받아 news.json으로 저장합니다.
 
 사용법
   NAVER_CLIENT_ID=... NAVER_CLIENT_SECRET=... python3 fetch_news.py -o news.json
@@ -9,7 +9,13 @@
 """
 import argparse, datetime as dt, difflib, email.utils, html, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
-API = "https://openapi.naver.com/v1/search/news.json"
+# 두 가지 발급 경로 지원
+#  - openapi: 네이버 개발자센터(developers.naver.com) 키
+#  - hub    : NAVER API HUB(네이버 클라우드 콘솔) 키 — Client ID 약 10자, Secret 약 40자
+ENDPOINTS = {
+    "openapi": ("https://openapi.naver.com/v1/search/news.json", "X-Naver-Client-Id", "X-Naver-Client-Secret", {}),
+    "hub": ("https://naverapihub.apigw.ntruss.com/search/v1/news", "X-NCP-APIGW-API-KEY-ID", "X-NCP-APIGW-API-KEY", {"format": "json"}),
+}
 QUERIES = ["HBM", "고대역폭메모리", "SK하이닉스 HBM", "삼성전자 HBM", "마이크론 HBM", "HBM4"]
 # HBM이 다른 뜻으로 쓰인 기사를 거르기 위한 반도체 문맥 단어(하나 이상 포함해야 통과)
 CONTEXT = ["반도체", "메모리", "D램", "DRAM", "하이닉스", "삼성", "마이크론", "Micron", "엔비디아", "NVIDIA",
@@ -43,12 +49,30 @@ def company_of(title):
 def norm(title):
     return re.sub(r"[^0-9A-Za-z가-힣]", "", title).lower()
 
-def fetch(query, cid, secret, display):
-    url = API + "?" + urllib.parse.urlencode({"query": query, "display": display, "sort": "date"})
-    req = urllib.request.Request(url, headers={"X-Naver-Client-Id": cid, "X-Naver-Client-Secret": secret})
+def find_items(obj):
+    """응답에서 기사 목록(title이 있는 dict의 list)을 찾음. 응답 구조가 조금 달라도 동작하도록."""
+    if isinstance(obj, list) and obj and all(isinstance(x, dict) for x in obj) and any("title" in x for x in obj):
+        return obj
+    if isinstance(obj, dict):
+        if "items" in obj and isinstance(obj["items"], list):
+            return obj["items"]
+        for v in obj.values():
+            found = find_items(v)
+            if found is not None:
+                return found
+    return None
+
+def fetch(query, cid, secret, display, mode):
+    base, hid, hsec, extra = ENDPOINTS[mode]
+    url = base + "?" + urllib.parse.urlencode({"query": query, "display": display, "start": 1, "sort": "date", **extra})
+    req = urllib.request.Request(url, headers={hid: cid, hsec: secret, "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
-            return json.load(r).get("items", [])
+            body = json.load(r)
+            items = find_items(body)
+            if items is None:
+                raise RuntimeError("응답에 기사 목록 없음 (최상위 키: " + ", ".join(list(body)[:10]) + ")")
+            return items
     except urllib.error.HTTPError as e:  # 네이버 오류 코드·설명을 그대로 남김(키 값은 출력하지 않음)
         try:
             body = json.loads(e.read().decode("utf-8", "replace"))
@@ -115,16 +139,29 @@ def main():
         print(f"Client ID 길이 {len(cid.strip())}자, Secret 길이 {len(secret.strip())}자"
               + (" (앞뒤 공백 있음)" if cid != cid.strip() or secret != secret.strip() else ""), file=sys.stderr)
         cid, secret = cid.strip(), secret.strip()
-        raw, failed = [], 0
-        for q in QUERIES:
-            try:
-                raw += fetch(q, cid, secret, a.display)
-            except Exception as e:  # 한 검색어 실패는 건너뜀
-                failed += 1
-                print(f"[경고] '{q}' 요청 실패: {e}", file=sys.stderr)
-        if failed == len(QUERIES):
-            sys.exit("모든 검색어 요청 실패: 키 값·검색 API 사용 설정을 확인하세요.")
+        # NAVER_API=hub|openapi 로 지정 가능. 미지정 시 키 길이로 추정하고, 실패하면 다른 쪽도 시도
+        pref = os.environ.get("NAVER_API", "").strip().lower()
+        if pref not in ENDPOINTS:
+            pref = "hub" if len(secret) >= 30 else "openapi"
+        modes = [pref] + [m for m in ENDPOINTS if m != pref]
+        raw = []
+        for mode in modes:
+            failed = 0
+            print(f"[정보] {mode} 방식으로 요청", file=sys.stderr)
+            for q in QUERIES:
+                try:
+                    raw += fetch(q, cid, secret, a.display, mode)
+                except Exception as e:  # 한 검색어 실패는 건너뜀
+                    failed += 1
+                    print(f"[경고] '{q}' 요청 실패: {e}", file=sys.stderr)
+            if failed < len(QUERIES):
+                break
+        else:
+            sys.exit("모든 검색어 요청 실패: 키 값·검색 API(뉴스) 사용 설정을 확인하세요.")
         items, is_sample = build(raw, a.days, a.limit, now), False
+        print(f"[정보] 받은 기사 {len(raw)}건 → 필터 후 {len(items)}건", file=sys.stderr)
+        if raw and not items:
+            print("[정보] 첫 기사 필드: " + ", ".join(raw[0].keys()) + " / pubDate=" + str(raw[0].get("pubDate")), file=sys.stderr)
         if not items and os.path.exists(a.out):
             sys.exit("새 기사 0건: 기존 news.json을 유지합니다.")
     data = {"generated_at": now.isoformat(timespec="minutes"), "source": "네이버 뉴스 검색 API",
