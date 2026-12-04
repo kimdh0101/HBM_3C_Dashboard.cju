@@ -1,0 +1,55 @@
+# 대시보드(index.html)에 네이버 HBM 뉴스 티커를 넣어 GitHub Pages로 배포합니다.
+# - main에 push할 때, 하루 4번(KST 09·12·15·18시경), 수동 실행(Actions 탭 → Run workflow) 시 동작
+# - 필요한 설정: Settings → Pages → Source: "GitHub Actions"
+#               Settings → Secrets and variables → Actions: NAVER_CLIENT_ID, NAVER_CLIENT_SECRET
+# - 뉴스 수집이 실패하면 티커 없이 대시보드만 배포합니다(사이트는 항상 열림).
+name: Deploy dashboard with HBM news ticker
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "7 0,3,6,9 * * *"   # UTC
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch news
+        continue-on-error: true
+        env:
+          NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
+          NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
+        run: python3 ticker/fetch_news.py -o news.json
+      - name: Build site
+        run: |
+          mkdir -p _site
+          if [ -s news.json ]; then
+            python3 ticker/inject_ticker.py index.html news.json -o _site/index.html
+          else
+            echo "::warning::뉴스 수집 실패 - 티커 없이 배포합니다."
+            cp index.html _site/index.html
+          fi
+          touch _site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
